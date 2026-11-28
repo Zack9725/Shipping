@@ -4,7 +4,13 @@ const QS = {
   PATH: "data.csv",
   BRANCH: "main",
   SHEET: "Sheet1",
-  COLS: 19
+  COLS: 19,
+  WEIGHT_COLS: [3, 8, 13, 17],
+  COLORS: {
+    ADDED: "#d9ead3",
+    MODIFIED: "#ffe599",
+    REMOVED: "#f4cccc"
+  }
 };
 
 // ================================
@@ -17,6 +23,8 @@ function onOpen() {
     .addItem("Pull Latest Data", "pullLatestData")
     .addItem("Publish Changes", "publishChanges")
     .addItem("Check Sync Status", "checkSyncStatus")
+    .addSeparator()
+    .addItem("Clear Change Highlights", "clearChangeHighlights")
     .addSeparator()
     .addItem("Configure GitHub Token", "configureToken")
     .addToUi();
@@ -162,6 +170,56 @@ function fingerprint(rows) {
 }
 
 // ================================
+// CELL COMPARISON
+// ================================
+
+function isWeightCell(row, col) {
+  return row >= 2 && QS.WEIGHT_COLS.includes(col);
+}
+
+function isNumeric(value) {
+  return String(value).trim() !== "" &&
+    Number.isFinite(Number(value));
+}
+
+function valuesEqual(a, b, row, col) {
+  if (a === b) return true;
+
+  if (
+    isWeightCell(row, col) &&
+    isNumeric(a) &&
+    isNumeric(b)
+  ) {
+    return Number(a) === Number(b);
+  }
+
+  return false;
+}
+
+function getCellValue(rows, row, col) {
+  return rows[row]?.[col] ?? "";
+}
+
+function rowsEquivalent(a, b) {
+  const totalRows = Math.max(a.length, b.length);
+
+  for (let r = 0; r < totalRows; r++) {
+    for (let c = 0; c < QS.COLS; c++) {
+      if (!valuesEqual(
+        getCellValue(a, r, c),
+        getCellValue(b, r, c),
+        r,
+        c
+      )) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+// ================================
 // GITHUB READ
 // ================================
 
@@ -208,6 +266,64 @@ function saveSyncState(sha, rows) {
 }
 
 // ================================
+// CHANGE HIGHLIGHTS
+// ================================
+
+function highlightCell(cell, color) {
+  const key = "QS_HIGHLIGHT_" + cell.getA1Notation();
+
+  // Remember original background only once.
+  if (props().getProperty(key) === null) {
+    props().setProperty(
+      key,
+      cell.getBackground()
+    );
+  }
+
+  cell.setBackground(color);
+}
+
+function clearChangeHighlights() {
+  const ui = SpreadsheetApp.getUi();
+  const lock = LockService.getDocumentLock();
+
+  let count = 0;
+
+  try {
+    lock.waitLock(10000);
+
+    const sheet = getSheet();
+    const properties = props().getProperties();
+    const prefix = "QS_HIGHLIGHT_";
+
+    Object.keys(properties).forEach(function(key) {
+      if (!key.startsWith(prefix)) return;
+
+      const address = key.substring(prefix.length);
+
+      sheet.getRange(address)
+        .setBackground(properties[key]);
+
+      props().deleteProperty(key);
+      count++;
+    });
+
+    SpreadsheetApp.flush();
+
+  } catch (error) {
+    ui.alert(
+      "Clear highlights failed:\n" + error.message
+    );
+    return;
+
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+
+  ui.alert(count + " cell highlights cleared.");
+}
+
+// ================================
 // PULL: GITHUB → SHEETS
 // ================================
 
@@ -221,18 +337,23 @@ function pullLatestData() {
     const remote = getRemoteData();
 
     if (!remote.rows.length) {
-      throw new Error("Remote CSV is empty. Pull cancelled.");
+      throw new Error(
+        "Remote CSV is empty. Pull cancelled."
+      );
     }
 
-    const hasLocalChanges =
-      savedHash ? localHash !== savedHash : true;
+    const identical = rowsEquivalent(
+      localRows,
+      remote.rows
+    );
 
-    if (hasLocalChanges) {
+    if (
+      !identical &&
+      (!savedHash || localHash !== savedHash)
+    ) {
       const confirm = ui.alert(
-        "Overwrite local data?",
-        "Sheets may contain unpublished changes.\n\n" +
-        "Pulling will replace data in columns A:S.\n" +
-        "Columns T onwards will not be touched.\n\n" +
+        "Unpublished local changes",
+        "Pulling may replace unpublished changes in A:S.\n\n" +
         "Continue?",
         ui.ButtonSet.YES_NO
       );
@@ -243,84 +364,139 @@ function pullLatestData() {
     const lock = LockService.getDocumentLock();
     lock.waitLock(10000);
 
+    let added = 0;
+    let modified = 0;
+    let removed = 0;
+
     try {
-      // Recheck after confirmation.
       if (fingerprint(readLocalRows()) !== localHash) {
         throw new Error(
           "Local data changed during pull. Try again."
         );
       }
 
-      const latest = getRemoteData();
-
-      if (latest.sha !== remote.sha) {
+      if (getRemoteData().sha !== remote.sha) {
         throw new Error(
           "GitHub changed during pull. Try again."
         );
       }
 
-      const sheet = getSheet();
-      const oldLength = localRows.length;
-      const newLength = remote.rows.length;
+      if (identical) {
+        saveSyncState(remote.sha, localRows);
 
-      if (newLength > sheet.getMaxRows()) {
-        sheet.insertRowsAfter(
-          sheet.getMaxRows(),
-          newLength - sheet.getMaxRows()
+      } else {
+        const sheet = getSheet();
+
+        const totalRows = Math.max(
+          localRows.length,
+          remote.rows.length
         );
+
+        if (totalRows > sheet.getMaxRows()) {
+          sheet.insertRowsAfter(
+            sheet.getMaxRows(),
+            totalRows - sheet.getMaxRows()
+          );
+        }
+
+        for (let r = 0; r < totalRows; r++) {
+          for (let c = 0; c < QS.COLS; c++) {
+
+            const oldValue = getCellValue(
+              localRows, r, c
+            );
+
+            const newValue = getCellValue(
+              remote.rows, r, c
+            );
+
+            // Never touch unchanged cells.
+            if (valuesEqual(
+              oldValue, newValue, r, c
+            )) {
+              continue;
+            }
+
+            const cell = sheet.getRange(
+              r + 1,
+              c + 1
+            );
+
+            if (newValue === "") {
+              cell.clearContent();
+
+              highlightCell(
+                cell,
+                QS.COLORS.REMOVED
+              );
+
+              removed++;
+
+            } else {
+              if (
+                isWeightCell(r, c) &&
+                isNumeric(newValue)
+              ) {
+                // Respect existing numeric formatting.
+                cell.setValue(Number(newValue));
+
+              } else {
+                // Preserve literal text and leading zeros.
+                cell.setValue("'" + newValue);
+              }
+
+              if (oldValue === "") {
+                highlightCell(
+                  cell,
+                  QS.COLORS.ADDED
+                );
+
+                added++;
+
+              } else {
+                highlightCell(
+                  cell,
+                  QS.COLORS.MODIFIED
+                );
+
+                modified++;
+              }
+            }
+          }
+        }
+
+        SpreadsheetApp.flush();
+
+        const actualRows = readLocalRows();
+
+        // Verify imported data before saving sync state.
+        if (!rowsEquivalent(actualRows, remote.rows)) {
+          throw new Error(
+            "Imported values differ from GitHub CSV.\n" +
+            "Inspect Sheets before publishing."
+          );
+        }
+
+        saveSyncState(remote.sha, actualRows);
       }
-
-      // Preserve text values, including leading zeros.
-      // Escape values that Sheets could interpret as formulas.
-      const values = remote.rows.map(function(row) {
-        return row.map(function(value) {
-          return /^[=+@'-]/.test(value)
-            ? "'" + value
-            : value;
-        });
-      });
-
-      const range = sheet.getRange(
-        1, 1, newLength, QS.COLS
-      );
-
-      range.setNumberFormat("@");
-      range.setValues(values);
-
-      // Clear leftover rows within A:S only.
-      if (oldLength > newLength) {
-        sheet.getRange(
-          newLength + 1,
-          1,
-          oldLength - newLength,
-          QS.COLS
-        ).clearContent();
-      }
-
-      SpreadsheetApp.flush();
-
-      const actualRows = readLocalRows();
-
-      if (
-        fingerprint(actualRows) !==
-        fingerprint(remote.rows)
-      ) {
-        throw new Error(
-          "Pulled values differ from remote CSV. " +
-          "Inspect Sheets before publishing."
-        );
-      }
-
-      saveSyncState(remote.sha, actualRows);
 
     } finally {
       lock.releaseLock();
     }
 
+    if (identical) {
+      ui.alert(
+        "Already synchronized. No cells were modified."
+      );
+      return;
+    }
+
     ui.alert(
       "Pull successful",
-      remote.rows.length + " rows synchronized.\n" +
-      "Sheets is now up to date.",
+      "Added: " + added + " cells\n" +
+      "Modified: " + modified + " cells\n" +
+      "Removed: " + removed + " cells\n\n" +
+      "Unchanged cells were not touched.",
       ui.ButtonSet.OK
     );
 
@@ -361,7 +537,11 @@ function publishChanges() {
       );
     }
 
-    if (localHash === savedHash) {
+    if (
+      localHash === savedHash ||
+      rowsEquivalent(localRows, remote.rows)
+    ) {
+      saveSyncState(remote.sha, localRows);
       ui.alert("No changes to publish.");
       return;
     }
@@ -383,7 +563,9 @@ function publishChanges() {
         props().getProperty("LAST_SYNC_SHA") !== savedSha ||
         props().getProperty("LAST_SYNC_HASH") !== savedHash
       ) {
-        throw new Error("Sync state changed. Try again.");
+        throw new Error(
+          "Sync state changed. Try again."
+        );
       }
 
       if (fingerprint(readLocalRows()) !== localHash) {
@@ -403,8 +585,7 @@ function publishChanges() {
 
         branch: QS.BRANCH,
 
-        // Use last synchronized SHA,
-        // NOT the latest remote SHA.
+        // Use last synchronized SHA.
         sha: savedSha
       };
 
@@ -431,9 +612,14 @@ function publishChanges() {
         );
       }
 
-      const result = JSON.parse(response.getContentText());
+      const result = JSON.parse(
+        response.getContentText()
+      );
 
-      saveSyncState(result.content.sha, localRows);
+      saveSyncState(
+        result.content.sha,
+        localRows
+      );
 
     } finally {
       lock.releaseLock();
@@ -462,20 +648,30 @@ function checkSyncStatus() {
     const savedHash = props().getProperty("LAST_SYNC_HASH");
 
     if (!savedSha || !savedHash) {
-      ui.alert("Not initialized. Pull Latest Data first.");
+      ui.alert(
+        "Not initialized. Pull Latest Data first."
+      );
       return;
     }
 
+    const localRows = readLocalRows();
+    const remote = getRemoteData();
+
     const localChanged =
-      fingerprint(readLocalRows()) !== savedHash;
+      fingerprint(localRows) !== savedHash;
 
     const remoteChanged =
-      getRemoteData().sha !== savedSha;
+      remote.sha !== savedSha;
 
     let status;
     let message;
 
-    if (localChanged && remoteChanged) {
+    if (rowsEquivalent(localRows, remote.rows)) {
+      status = "🟢 Synchronized";
+      message =
+        "Sheets and GitHub contain equivalent data.";
+
+    } else if (localChanged && remoteChanged) {
       status = "🔴 Conflict";
       message =
         "Both Sheets and GitHub have changed.\n" +
@@ -483,15 +679,18 @@ function checkSyncStatus() {
 
     } else if (localChanged) {
       status = "🟡 Local Changes";
-      message = "Sheets contains unpublished changes.";
+      message =
+        "Sheets contains unpublished changes.";
 
     } else if (remoteChanged) {
       status = "🔵 Remote Changes";
-      message = "Pull Latest Data to update Sheets.";
+      message =
+        "Pull Latest Data to update Sheets.";
 
     } else {
-      status = "🟢 Synchronized";
-      message = "Sheets and GitHub are synchronized.";
+      status = "🔴 Data Mismatch";
+      message =
+        "Inspect local and remote data before publishing.";
     }
 
     ui.alert(
@@ -502,6 +701,8 @@ function checkSyncStatus() {
     );
 
   } catch (error) {
-    ui.alert("Status check failed:\n" + error.message);
+    ui.alert(
+      "Status check failed:\n" + error.message
+    );
   }
-}
+    }

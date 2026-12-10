@@ -6,6 +6,15 @@ const QS = {
   SHEET: "Sheet1",
   COLS: 19,
   WEIGHT_COLS: [3, 8, 13, 17],
+  // PN cells (Carton = B, Pallet = G, Crate = L) get rich-text formatting
+  // after every pull. Sizes are in points.
+  PN: {
+    COLS: [1, 6, 11],     // 0-based: B, G, L
+    FIRST_ROW: 3,         // first data row in the sheet
+    FOCUS_SIZE: 12,       // the 2-3 digit main number: always bold
+    DUPE_SIZE: 11         // 3 digits before it: bold only when that main
+                          // number is duplicated in the same table
+  },
   COLORS: {
     ADDED: "#d9ead3",
     MODIFIED: "#ffe599",
@@ -24,6 +33,7 @@ function onOpen() {
     .addItem("Publish Changes", "publishChanges")
     .addItem("Check Sync Status", "checkSyncStatus")
     .addSeparator()
+    .addItem("Format PN Cells", "formatPnCellsMenu")
     .addItem("Clear Change Highlights", "clearChangeHighlights")
     .addSeparator()
     .addItem("Configure GitHub Token", "configureToken")
@@ -266,6 +276,121 @@ function saveSyncState(sha, rows) {
 }
 
 // ================================
+// PN FORMATTING
+// ================================
+
+// Same PN template as the QuickShip Data Manager:
+//   <prefix><segment>-<2-3 digit main number>-<variant>...
+//   e.g. 853-151282-002-V-635, 02-346367-00-FG-635, 853-152588-006-DEV-635
+const PN_TEMPLATE = /^(.*?)([^-]+)-(\d{2,3})(-[A-Za-z]+(?:-|$).*)$/i;
+
+function pnParts(value) {
+  return String(value).match(PN_TEMPLATE);
+}
+
+/**
+ * Re-applies PN formatting to the Carton / Pallet / Crate PN columns:
+ *   - the 2-3 digit main number            -> bold, FOCUS_SIZE
+ *   - the 3 characters right before it     -> bold, DUPE_SIZE, but ONLY when
+ *     that main number appears on more than one PN in the same table
+ *   - everything else                      -> cell default (plain)
+ * Cells that don't match the template are left exactly as they are.
+ * Returns the number of PN cells formatted.
+ */
+function formatPnCells() {
+  const sheet = getSheet();
+  const lastRow = sheet.getLastRow();
+
+  if (lastRow < QS.PN.FIRST_ROW) return 0;
+
+  const rowCount = lastRow - QS.PN.FIRST_ROW + 1;
+
+  const focusStyle = SpreadsheetApp.newTextStyle()
+    .setBold(true)
+    .setFontSize(QS.PN.FOCUS_SIZE)
+    .build();
+
+  const dupeStyle = SpreadsheetApp.newTextStyle()
+    .setBold(true)
+    .setFontSize(QS.PN.DUPE_SIZE)
+    .build();
+
+  let formatted = 0;
+
+  QS.PN.COLS.forEach(function(col) {
+    const range = sheet.getRange(
+      QS.PN.FIRST_ROW, col + 1, rowCount, 1
+    );
+
+    const existing = range.getRichTextValues();
+    const texts = range.getValues().map(function(row) {
+      return String(row[0]);
+    });
+
+    // How many PNs in THIS table share each main number?
+    const counts = {};
+
+    texts.forEach(function(text) {
+      const m = pnParts(text);
+      if (!m) return;
+
+      const key = Number(m[3]);
+      counts[key] = (counts[key] || 0) + 1;
+    });
+
+    const output = texts.map(function(text, i) {
+      const m = pnParts(text);
+
+      if (!m) return [existing[i][0]];
+
+      const segStart = m[1].length;
+      const segEnd = segStart + m[2].length;
+      const mainStart = segEnd + 1;               // skip the "-"
+      const mainEnd = mainStart + m[3].length;
+
+      const builder = SpreadsheetApp.newRichTextValue().setText(text);
+
+      if (counts[Number(m[3])] > 1) {
+        builder.setTextStyle(
+          Math.max(segStart, segEnd - 3),
+          segEnd,
+          dupeStyle
+        );
+      }
+
+      builder.setTextStyle(mainStart, mainEnd, focusStyle);
+
+      formatted++;
+      return [builder.build()];
+    });
+
+    range.setRichTextValues(output);
+  });
+
+  return formatted;
+}
+
+function formatPnCellsMenu() {
+  const ui = SpreadsheetApp.getUi();
+  const lock = LockService.getDocumentLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const count = formatPnCells();
+    SpreadsheetApp.flush();
+
+    ui.alert(count + " PN cells formatted.");
+
+  } catch (error) {
+    ui.alert("Format failed:\n" + error.message);
+
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+// ================================
 // CHANGE HIGHLIGHTS
 // ================================
 
@@ -367,6 +492,8 @@ function pullLatestData() {
     let added = 0;
     let modified = 0;
     let removed = 0;
+    let formatted = 0;
+    let formatError = "";
 
     try {
       if (fingerprint(readLocalRows()) !== localHash) {
@@ -478,6 +605,14 @@ function pullLatestData() {
         }
 
         saveSyncState(remote.sha, actualRows);
+
+        // Formatting only changes fonts, never values, so the sync state
+        // above stays valid. A failure here must not fail the pull.
+        try {
+          formatted = formatPnCells();
+        } catch (formatErr) {
+          formatError = formatErr.message;
+        }
       }
 
     } finally {
@@ -496,7 +631,10 @@ function pullLatestData() {
       "Added: " + added + " cells\n" +
       "Modified: " + modified + " cells\n" +
       "Removed: " + removed + " cells\n\n" +
-      "Unchanged cells were not touched.",
+      "Unchanged cells were not touched.\n" +
+      (formatError
+        ? "PN formatting failed: " + formatError
+        : "PN formatting applied to " + formatted + " cells."),
       ui.ButtonSet.OK
     );
 

@@ -12,9 +12,18 @@ const QS = {
     COLS: [1, 6, 11],     // 0-based: B, G, L
     FIRST_ROW: 3,         // first data row in the sheet
     FOCUS_SIZE: 12,       // the 2-3 digit main number: always bold
-    DUPE_SIZE: 11         // 3 digits before it: bold only when that main
-                          // number is duplicated in the same table
+    DUPE_SIZE: 12         // 3 digits before it: bold only when that main
+                          // number appears on more than one PN anywhere in
+                          // Carton / Pallet / Crate (e.g. 002 in all three)
   },
+  // Table blocks: first..last = all columns of the block (alias included),
+  // border = first column that gets table borders (alias column has none).
+  TABLES: [
+    { first: 0,  last: 3,  border: 1  },   // Carton  A:D  -> borders B:D
+    { first: 5,  last: 8,  border: 6  },   // Pallet  F:I  -> borders G:I
+    { first: 10, last: 13, border: 11 },   // Crate   K:N  -> borders L:N
+    { first: 15, last: 18, border: 15 }    // Special P:S  -> borders P:S
+  ],
   COLORS: {
     ADDED: "#d9ead3",
     MODIFIED: "#ffe599",
@@ -33,7 +42,7 @@ function onOpen() {
     .addItem("Publish Changes", "publishChanges")
     .addItem("Check Sync Status", "checkSyncStatus")
     .addSeparator()
-    .addItem("Format PN Cells", "formatPnCellsMenu")
+    .addItem("Format Tables & PN Cells", "formatPnCellsMenu")
     .addItem("Clear Change Highlights", "clearChangeHighlights")
     .addSeparator()
     .addItem("Configure GitHub Token", "configureToken")
@@ -315,33 +324,42 @@ function formatPnCells() {
     .setFontSize(QS.PN.DUPE_SIZE)
     .build();
 
-  let formatted = 0;
-
-  QS.PN.COLS.forEach(function(col) {
+  // Read all three PN columns first.
+  const columns = QS.PN.COLS.map(function(col) {
     const range = sheet.getRange(
       QS.PN.FIRST_ROW, col + 1, rowCount, 1
     );
 
-    const existing = range.getRichTextValues();
-    const texts = range.getValues().map(function(row) {
-      return String(row[0]);
-    });
+    return {
+      range: range,
+      existing: range.getRichTextValues(),
+      texts: range.getValues().map(function(row) {
+        return String(row[0]);
+      })
+    };
+  });
 
-    // How many PNs in THIS table share each main number?
-    const counts = {};
+  // How many PNs share each main number ACROSS Carton / Pallet / Crate?
+  // 002 is 002 no matter which table it sits in.
+  const counts = {};
 
-    texts.forEach(function(text) {
+  columns.forEach(function(column) {
+    column.texts.forEach(function(text) {
       const m = pnParts(text);
       if (!m) return;
 
       const key = Number(m[3]);
       counts[key] = (counts[key] || 0) + 1;
     });
+  });
 
-    const output = texts.map(function(text, i) {
+  let formatted = 0;
+
+  columns.forEach(function(column) {
+    const output = column.texts.map(function(text, i) {
       const m = pnParts(text);
 
-      if (!m) return [existing[i][0]];
+      if (!m) return [column.existing[i][0]];
 
       const segStart = m[1].length;
       const segEnd = segStart + m[2].length;
@@ -364,10 +382,126 @@ function formatPnCells() {
       return [builder.build()];
     });
 
-    range.setRichTextValues(output);
+    column.range.setRichTextValues(output);
   });
 
   return formatted;
+}
+
+// ================================
+// TABLE FORMATTING
+// ================================
+
+function columnLetter(n) {          // 1-based, A..Z is enough for A:S
+  return String.fromCharCode(64 + n);
+}
+
+function groupHasData(rows, r, table) {
+  for (let c = table.first; c <= table.last; c++) {
+    if (String(getCellValue(rows, r, c)).trim() !== "") return true;
+  }
+  return false;
+}
+
+/**
+ * Before new values are written: every entry that is NEW in a table
+ * (row was empty in that table, now has data) copies the cell formatting
+ * of the table's first existing entry (font, alignment, number format such
+ * as 0.0 for weights). Backgrounds come from the template's ORIGINAL colour,
+ * not a leftover change highlight.
+ */
+function prepareNewEntryFormats(sheet, oldRows, newRows, totalRows) {
+  const firstIdx = QS.PN.FIRST_ROW - 1;
+  const saved = props().getProperties();
+  let prepared = 0;
+
+  QS.TABLES.forEach(function(table) {
+    let tpl = -1;
+
+    for (let r = firstIdx; r < oldRows.length; r++) {
+      if (groupHasData(oldRows, r, table)) { tpl = r; break; }
+    }
+
+    if (tpl < 0) return;   // empty table: nothing to copy from
+
+    const width = table.last - table.first + 1;
+    const tplRange = sheet.getRange(tpl + 1, table.first + 1, 1, width);
+    const tplBgs = tplRange.getBackgrounds()[0].map(function(bg, k) {
+      const key = "QS_HIGHLIGHT_" + columnLetter(table.first + k + 1) + (tpl + 1);
+      return saved[key] !== undefined ? saved[key] : bg;
+    });
+
+    for (let r = firstIdx; r < totalRows; r++) {
+      if (r === tpl) continue;
+      if (groupHasData(oldRows, r, table)) continue;
+      if (!groupHasData(newRows, r, table)) continue;
+
+      tplRange.copyFormatToRange(
+        sheet, table.first + 1, table.last + 1, r + 1, r + 1
+      );
+      sheet.getRange(r + 1, table.first + 1, 1, width)
+        .setBackgrounds([tplBgs]);
+
+      prepared++;
+    }
+  });
+
+  return prepared;
+}
+
+/**
+ * Draws the table grid for every row that has an entry and removes it from
+ * rows that don't (removed entries, or rows left empty after a shift).
+ * Carton / Pallet / Crate borders skip the alias column. Special is handled
+ * per row too, so the blank spacer row between non-VTM and VTM stays open.
+ * Header row (row 2) is never touched. Returns number of bordered rows.
+ */
+function formatTables(rows) {
+  const sheet = getSheet();
+  const firstIdx = QS.PN.FIRST_ROW - 1;
+  const endIdx = Math.max(sheet.getMaxRows(), rows.length);
+  const fill = [];
+  const clear = [];
+  let bordered = 0;
+
+  QS.TABLES.forEach(function(table) {
+    const colA = columnLetter(table.border + 1);
+    const colB = columnLetter(table.last + 1);
+    let runStart = firstIdx;
+    let runFilled = null;
+
+    for (let r = firstIdx; r <= endIdx; r++) {
+      const filled = r < endIdx ? groupHasData(rows, r, table) : null;
+
+      if (filled === true) bordered++;
+
+      if (filled !== runFilled) {
+        if (runFilled !== null && r > runStart) {
+          (runFilled ? fill : clear).push(
+            colA + (runStart + 1) + ":" + colB + r
+          );
+        }
+        runStart = r;
+        runFilled = filled;
+      }
+    }
+  });
+
+  // Clear first, then draw: shared edges (bottom of the last entry) are
+  // restored by the draw pass.
+  if (clear.length) {
+    sheet.getRangeList(clear)
+      .setBorder(false, false, false, false, false, false);
+  }
+
+  if (fill.length) {
+    sheet.getRangeList(fill).setBorder(
+      true, true, true, true, true, true,
+      "#000000", SpreadsheetApp.BorderStyle.SOLID
+    );
+  }
+
+  return bordered;
 }
 
 function formatPnCellsMenu() {
@@ -377,10 +511,14 @@ function formatPnCellsMenu() {
   try {
     lock.waitLock(10000);
 
+    const rows = formatTables(readLocalRows());
     const count = formatPnCells();
     SpreadsheetApp.flush();
 
-    ui.alert(count + " PN cells formatted.");
+    ui.alert(
+      "Table borders applied to " + rows + " entry rows.\n" +
+      count + " PN cells formatted."
+    );
 
   } catch (error) {
     ui.alert("Format failed:\n" + error.message);
@@ -526,6 +664,12 @@ function pullLatestData() {
           );
         }
 
+        // New entries inherit the table's cell formatting before values
+        // and change highlights are written.
+        prepareNewEntryFormats(
+          sheet, localRows, remote.rows, totalRows
+        );
+
         for (let r = 0; r < totalRows; r++) {
           for (let c = 0; c < QS.COLS; c++) {
 
@@ -609,6 +753,7 @@ function pullLatestData() {
         // Formatting only changes fonts, never values, so the sync state
         // above stays valid. A failure here must not fail the pull.
         try {
+          formatTables(actualRows);
           formatted = formatPnCells();
         } catch (formatErr) {
           formatError = formatErr.message;
@@ -633,8 +778,9 @@ function pullLatestData() {
       "Removed: " + removed + " cells\n\n" +
       "Unchanged cells were not touched.\n" +
       (formatError
-        ? "PN formatting failed: " + formatError
-        : "PN formatting applied to " + formatted + " cells."),
+        ? "Table / PN formatting failed: " + formatError
+        : "Tables re-bordered. PN formatting applied to " +
+          formatted + " cells."),
       ui.ButtonSet.OK
     );
 
